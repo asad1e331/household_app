@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -8,16 +9,89 @@ import 'package:hive/hive.dart';
 import 'conflict_store.dart';
 import 'household_conflict.dart';
 import 'mock_api.dart';
+import 'photo_service.dart';
+import 'visit_photo.dart';
 
 class HouseholdProvider extends ChangeNotifier {
-  HouseholdProvider(this.households, this.queue, Box log, Box server)
-      : api = MockApi(server),
+  HouseholdProvider(this.households, this.queue, Box log, Box server,
+      this.photos, Box serverPhotos, this.photoService)
+      : serverPhotos = serverPhotos,
+        api = MockApi(server),
         store = ConflictStore(households: households, queue: queue, log: log);
 
   final Box households;
   final Box queue;
   final MockApi api;
   final ConflictStore store;
+  final Box photos;
+  final Box serverPhotos; // mock server side of photo uploads
+  final PhotoService photoService;
+
+  static const _photoPrefix = 'photo:';
+
+  Household? find(String id) {
+    final m = households.get(id) as Map?;
+    return m == null ? null : Household.fromMap(m);
+  }
+
+  List<VisitPhoto> photosFor(String householdId) => photos.values
+      .map((m) => VisitPhoto.fromMap(m as Map))
+      .where((p) => p.householdId == householdId)
+      .toList();
+
+  File photoFile(VisitPhoto photo) => photoService.fileFor(photo);
+
+  String photoStatus(VisitPhoto photo) {
+    final m = queue.get('$_photoPrefix${photo.id}') as Map?;
+    if (m == null) return 'Synced';
+    return (m['attempts'] as int) > 0 ? 'Failed' : 'Waiting';
+  }
+
+  Future<void> addPhoto(String householdId) async {
+    final original = await photoService.capture();
+    if (original == null) return; // cancelled
+    final photo = await photoService.save(original, householdId);
+    await photos.put(photo.id, photo.toMap());
+    await queue.put('$_photoPrefix${photo.id}', {'id': photo.id, 'attempts': 0});
+    _notify();
+    sync();
+  }
+
+  Future<void> _pushPhoto(String key) async {
+    final item = queue.get(key) as Map?;
+    if (item == null) return;
+    final m = photos.get(item['id']) as Map?;
+    if (m == null) {
+      await queue.delete(key);
+      return;
+    }
+    final photo = VisitPhoto.fromMap(m);
+    // The household must reach the server first (also waits on conflicts).
+    if (queue.containsKey(photo.householdId)) return;
+    try {
+      final bytes = await photoService.fileFor(photo).readAsBytes();
+      await serverPhotos.put(photo.id,
+          {'householdId': photo.householdId, 'bytes': bytes.length});
+      await queue.delete(key);
+    } catch (e) {
+      debugPrint('Photo upload failed: $e');
+      final attempts = (item['attempts'] as int) + 1;
+      await queue.put(key, {'id': photo.id, 'attempts': attempts});
+      _scheduleRetry(attempts);
+    }
+  }
+
+  /// Removes photos of households that are gone for good.
+  Future<void> _removeOrphanPhotos() async {
+    for (final m in photos.values.toList()) {
+      final photo = VisitPhoto.fromMap(m as Map);
+      if (households.containsKey(photo.householdId) ||
+          queue.containsKey(photo.householdId)) continue;
+      await queue.delete('$_photoPrefix${photo.id}');
+      await photos.delete(photo.id);
+      await photoService.delete(photo);
+    }
+  }
 
   StreamSubscription? _network;
   Timer? _retryTimer;
@@ -130,6 +204,7 @@ class HouseholdProvider extends ChangeNotifier {
         _syncAgain = false;
         await _pull();
         await _push();
+        await _removeOrphanPhotos();
       } while (_syncAgain && online);
     } catch (e) {
       debugPrint('Sync failed: $e');
@@ -151,6 +226,11 @@ class HouseholdProvider extends ChangeNotifier {
   Future<void> _push() async {
     for (final id in queue.keys.cast<String>().toList()) {
       if (!online) return;
+      if (id.startsWith(_photoPrefix)) {
+        await _pushPhoto(id);
+        _notify();
+        continue;
+      }
       if (!store.canPush(id)) continue; // waiting for the user
       final raw = queue.get(id) as Map?;
       if (raw == null) continue;

@@ -11,6 +11,39 @@ flutter test
 flutter run
 ```
 
+## Camera setup
+
+- Android: nothing to add. `image_picker` opens the system camera app, so the app declares no camera permission.
+- iOS: after `flutter create .`, add this to `ios/Runner/Info.plist`. iOS then asks for permission on first use.
+
+```
+<key>NSCameraUsageDescription</key>
+<string>Take photos during household visits.</string>
+```
+
+Use a real phone or an emulator with a camera.
+
+## Photos
+
+**Compression** (`lib/photo_compressor.dart`)
+- Format JPEG, limit under 200,000 bytes.
+- Qualities tried: 80, 65, 50, 35. Target sizes (shorter side, never upscaled): 1600, 1280, 1024, 800, 640, 480, 320 px.
+- The first result under the limit is kept. If none fits, nothing is saved.
+
+**Storage path**
+- `<app documents directory>/visit_photos/<photoId>.jpg`
+- Hive box `photos` records the relative path, because the documents directory can change (iOS).
+- The camera's temporary original is deleted after compression.
+
+**Sync**
+- Each photo adds a `photo:<photoId>` item to the `sync_queue` box.
+- It uploads after its household has synced, and waits while that household is in conflict.
+- Uploads go to the mock server, which records the size only.
+
+**Limitations**
+- If Android closes the app while the camera is open, that photo is lost and must be retaken.
+- Photos cannot be deleted one by one; they are removed with their household.
+
 ## Try a conflict
 
 1. Add a household and wait for "Synced".

@@ -5,6 +5,7 @@ import 'household_conflict.dart';
 import 'household_form.dart';
 import 'household_provider.dart';
 import 'household_tile.dart';
+import 'visit_details_screen.dart';
 
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
@@ -36,7 +37,12 @@ class HomeScreen extends StatelessWidget {
                   household: h,
                   pending: provider.pending(h.id),
                   onResolve: (choice) => provider.resolveConflict(h.id, choice),
-                  onTap: () => _openForm(context, h),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => VisitDetailsScreen(householdId: h.id),
+                    ),
+                  ),
                   onRetry: provider.sync,
                   onDelete: () => provider.delete(h),
                   onServerEdit: () async {
