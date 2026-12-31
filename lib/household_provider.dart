@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
@@ -10,6 +9,7 @@ import 'conflict_store.dart';
 import 'household_conflict.dart';
 import 'mock_api.dart';
 import 'photo_service.dart';
+import 'retry_policy.dart';
 import 'visit_photo.dart';
 
 class HouseholdProvider extends ChangeNotifier {
@@ -41,11 +41,11 @@ class HouseholdProvider extends ChangeNotifier {
 
   File photoFile(VisitPhoto photo) => photoService.fileFor(photo);
 
-  String photoStatus(VisitPhoto photo) {
-    final m = queue.get('$_photoPrefix${photo.id}') as Map?;
-    if (m == null) return 'Synced';
-    return (m['attempts'] as int) > 0 ? 'Failed' : 'Waiting';
-  }
+  SyncStatus photoStatus(VisitPhoto photo) =>
+      statusOf('$_photoPrefix${photo.id}');
+
+  Future<void> retryPhoto(VisitPhoto photo) =>
+      retry('$_photoPrefix${photo.id}');
 
   Future<void> addPhoto(String householdId) async {
     final original = await photoService.capture();
@@ -68,16 +68,20 @@ class HouseholdProvider extends ChangeNotifier {
     final photo = VisitPhoto.fromMap(m);
     // The household must reach the server first (also waits on conflicts).
     if (queue.containsKey(photo.householdId)) return;
+    if (!isDue(item, DateTime.now())) return;
+    _sending.add(key);
+    _notify();
     try {
+      if (api.failUploads) throw Exception('Simulated upload failure');
       final bytes = await photoService.fileFor(photo).readAsBytes();
       await serverPhotos.put(photo.id,
           {'householdId': photo.householdId, 'bytes': bytes.length});
       await queue.delete(key);
     } catch (e) {
       debugPrint('Photo upload failed: $e');
-      final attempts = (item['attempts'] as int) + 1;
-      await queue.put(key, {'id': photo.id, 'attempts': attempts});
-      _scheduleRetry(attempts);
+      await queue.put(key, afterFailure(item, DateTime.now()));
+    } finally {
+      _sending.remove(key);
     }
   }
 
@@ -100,12 +104,47 @@ class HouseholdProvider extends ChangeNotifier {
   bool _syncAgain = false;
   bool _disposed = false;
   bool offlineMode = false; // demo switch
+  final _sending = <String>{}; // queue keys being uploaded right now
 
   bool get online => _hasNetwork && !offlineMode;
 
-  List<Household> get items =>
-      households.values.map((m) => Household.fromMap(m as Map)).toList()
-        ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+  List<Household> get items => households.values
+      .map((m) => Household.fromMap(m as Map))
+      .map((h) => h.withSyncStatus(statusOf(h.id)))
+      .toList()
+    ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+
+  SyncStatus statusOf(String key) {
+    final m = queue.get(key) as Map?;
+    if (m == null) return SyncStatus.synced;
+    if (isFailed(m)) return SyncStatus.failed;
+    if (_sending.contains(key) || (m['attempts'] as int? ?? 0) > 0) {
+      return SyncStatus.retrying;
+    }
+    return SyncStatus.pending;
+  }
+
+  /// Deletes that have not reached the server yet (no record left to show).
+  List<String> get unsyncedDeletes => queue.keys
+      .cast<String>()
+      .where((id) => !id.startsWith(_photoPrefix))
+      .where((id) => !households.containsKey(id))
+      .toList();
+
+  /// Manual retry: gives the item five new attempts.
+  Future<void> retry(String key) async {
+    final m = queue.get(key) as Map?;
+    if (m == null) return;
+    await queue.put(key, {...m, 'attempts': 0, 'nextRetryAt': null});
+    _notify();
+    sync();
+  }
+
+  void setFailUploads(bool value) {
+    api.failUploads = value;
+    _notify();
+    sync();
+  }
 
   QueueItem? pending(String id) {
     final m = queue.get(id) as Map?;
@@ -199,6 +238,7 @@ class HouseholdProvider extends ChangeNotifier {
     }
     _syncing = true;
     _retryTimer?.cancel();
+    var pullFailed = false;
     try {
       do {
         _syncAgain = false;
@@ -208,9 +248,10 @@ class HouseholdProvider extends ChangeNotifier {
       } while (_syncAgain && online);
     } catch (e) {
       debugPrint('Sync failed: $e');
-      _scheduleRetry(1);
+      pullFailed = true;
     } finally {
       _syncing = false;
+      _scheduleNextRetry(pullFailed);
       _notify();
     }
   }
@@ -233,7 +274,9 @@ class HouseholdProvider extends ChangeNotifier {
       }
       if (!store.canPush(id)) continue; // waiting for the user
       final raw = queue.get(id) as Map?;
-      if (raw == null) continue;
+      if (raw == null || !isDue(raw, DateTime.now())) continue;
+      _sending.add(id);
+      _notify();
       final item = QueueItem.fromMap(raw);
       final m = households.get(id) as Map?;
       try {
@@ -244,10 +287,12 @@ class HouseholdProvider extends ChangeNotifier {
         _syncAgain = true; // pull again, which flags the conflict
       } catch (e) {
         debugPrint('Push failed for $id: $e');
-        if (!identical(queue.get(id), raw)) continue;
-        final attempts = item.attempts + 1;
-        await queue.put(id, {...item.toMap(), 'attempts': attempts});
-        _scheduleRetry(attempts);
+        // Skip if the user changed the item while it was being sent.
+        if (identical(queue.get(id), raw)) {
+          await queue.put(id, afterFailure(raw, DateTime.now()));
+        }
+      } finally {
+        _sending.remove(id);
       }
       _notify();
     }
@@ -268,11 +313,30 @@ class HouseholdProvider extends ChangeNotifier {
     }
   }
 
-  void _scheduleRetry(int attempts) {
+  /// One timer, set for the item that is due first.
+  void _scheduleNextRetry(bool pullFailed) {
     if (_disposed) return;
     _retryTimer?.cancel();
-    final seconds = min(60, pow(2, min(attempts, 6)).toInt());
-    _retryTimer = Timer(Duration(seconds: seconds), sync);
+    int? earliest;
+    for (final key in queue.keys.cast<String>()) {
+      final m = queue.get(key) as Map;
+      final next = m['nextRetryAt'] as int?;
+      if (next == null || isFailed(m) || _isBlocked(key, m)) continue;
+      if (earliest == null || next < earliest) earliest = next;
+    }
+    if (earliest != null) {
+      final wait = earliest - DateTime.now().millisecondsSinceEpoch;
+      _retryTimer = Timer(Duration(milliseconds: wait), sync);
+    } else if (pullFailed) {
+      _retryTimer = Timer(const Duration(seconds: 30), sync);
+    }
+  }
+
+  /// Waiting for the user or for another item, so no timer is needed.
+  bool _isBlocked(String key, Map item) {
+    if (!key.startsWith(_photoPrefix)) return !store.canPush(key);
+    final photo = photos.get(item['id']) as Map?;
+    return photo != null && queue.containsKey(photo['householdId']);
   }
 
   void _notify() {

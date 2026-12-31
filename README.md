@@ -44,6 +44,31 @@ Use a real phone or an emulator with a camera.
 - If Android closes the app while the camera is open, that photo is lost and must be retaken.
 - Photos cannot be deleted one by one; they are removed with their household.
 
+## Sync retry policy
+
+Applies to household changes (add, edit, delete) and photo uploads.
+
+**Algorithm** (`lib/retry_policy.dart`): after the Nth failed attempt, wait 2^N seconds.
+
+| Attempt | Wait after failure |
+|---|---|
+| 1 | 2 s |
+| 2 | 4 s |
+| 3 | 8 s |
+| 4 | 16 s |
+| 5 | none, item is marked failed |
+
+- The limit is 5 attempts in total, including the first.
+- Each item keeps its own `attempts` and `nextRetryAt` in the queue, so delays survive an app restart.
+- Saving another record or reconnecting does not skip an item's delay.
+- No attempts are used while the app is offline. A version conflict does not count as a failure.
+- After failure there are no automatic retries. Tapping Retry, editing the record or choosing "Keep Local" starts again from 0.
+- Status icons: spinner while sending or waiting to retry, red cross when failed.
+- `syncStatus` on the household model is worked out from the queue, so the two cannot disagree.
+- No random jitter is added. A real server with many users should have it.
+
+**Try it:** tap the bug icon (uploads now fail), add a household and watch the spinner. After about 30 seconds it shows a red cross. Tap the bug icon again, then Retry.
+
 ## Try a conflict
 
 1. Add a household and wait for "Synced".

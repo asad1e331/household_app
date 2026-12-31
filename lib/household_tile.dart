@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'household_conflict.dart';
+import 'sync_status_icon.dart';
 
 class HouseholdTile extends StatelessWidget {
   const HouseholdTile({
@@ -8,7 +9,6 @@ class HouseholdTile extends StatelessWidget {
     required this.household,
     required this.onResolve,
     this.onTap,
-    this.pending,
     this.onRetry,
     this.onDelete,
     this.onServerEdit,
@@ -17,15 +17,18 @@ class HouseholdTile extends StatelessWidget {
   final Household household;
   final Future<void> Function(Resolution) onResolve;
   final VoidCallback? onTap;
-  final QueueItem? pending;
   final VoidCallback? onRetry;
   final VoidCallback? onDelete;
   final VoidCallback? onServerEdit;
 
   String get _status {
     if (household.conflict) return 'Conflict';
-    if (pending == null) return 'Synced';
-    return pending!.attempts > 0 ? 'Sync failed' : 'Waiting to sync';
+    return switch (household.syncStatus) {
+      SyncStatus.synced => 'Synced',
+      SyncStatus.pending => 'Waiting to sync',
+      SyncStatus.retrying => 'Retrying',
+      SyncStatus.failed => 'Sync failed',
+    };
   }
 
   @override
@@ -47,7 +50,8 @@ class HouseholdTile extends StatelessWidget {
               onPressed: () => _openDialog(context),
             )
           else ...[
-            if (pending != null && pending!.attempts > 0)
+            SyncStatusIcon(household.syncStatus),
+            if (household.syncStatus == SyncStatus.failed)
               IconButton(
                 icon: const Icon(Icons.refresh),
                 tooltip: 'Retry',

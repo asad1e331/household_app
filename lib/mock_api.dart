@@ -8,6 +8,7 @@ class StaleVersionException implements Exception {}
 class MockApi {
   MockApi(this.box);
   final Box box;
+  bool failUploads = false; // demo: make every upload fail
 
   ServerHousehold? _get(String id) {
     final m = box.get(id) as Map?;
@@ -22,6 +23,7 @@ class MockApi {
   /// Rejects a push that is based on an old version (like HTTP 409).
   Future<int> push(QueueItem item, Household? record) async {
     await Future.delayed(const Duration(milliseconds: 300));
+    if (failUploads) throw Exception('Simulated upload failure');
     final old = _get(item.id);
     if (old != null && old.version > item.baseVersion) {
       throw StaleVersionException();

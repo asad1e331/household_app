@@ -4,8 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import 'household_conflict.dart';
 import 'household_form.dart';
 import 'household_provider.dart';
+import 'sync_status_icon.dart';
 
 class VisitDetailsScreen extends StatefulWidget {
   const VisitDetailsScreen({super.key, required this.householdId});
@@ -102,13 +104,16 @@ class _VisitDetailsScreenState extends State<VisitDetailsScreen> {
                       ),
                     ),
                     Text('${(photo.bytes / 1000).round()} KB'),
-                    Text(provider.photoStatus(photo)),
+                    SyncStatusIcon(provider.photoStatus(photo)),
+                    if (provider.photoStatus(photo) == SyncStatus.failed)
+                      TextButton(
+                        onPressed: () => provider.retryPhoto(photo),
+                        child: const Text('Retry'),
+                      ),
                   ],
                 ),
             ],
           ),
-          if (photos.any((p) => provider.photoStatus(p) == 'Failed'))
-            TextButton(onPressed: provider.sync, child: const Text('Retry')),
         ],
       ),
       floatingActionButton: household.deletedLocally

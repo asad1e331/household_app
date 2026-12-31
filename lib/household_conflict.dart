@@ -4,6 +4,8 @@ enum SyncOp { create, update, delete }
 
 enum Resolution { keepLocal, acceptServer }
 
+enum SyncStatus { synced, pending, retrying, failed }
+
 class ServerHousehold {
   const ServerHousehold({
     required this.id,
@@ -47,6 +49,7 @@ class Household {
     this.conflict = false,
     this.conflictServer,
     this.deletedLocally = false,
+    this.syncStatus = SyncStatus.synced,
   });
 
   final String id, name, address, notes;
@@ -54,6 +57,19 @@ class Household {
   final bool conflict;
   final ServerHousehold? conflictServer; // kept so it can be resolved offline
   final bool deletedLocally; // local delete clashed with a server change
+  final SyncStatus syncStatus; // worked out from the queue, not saved
+
+  Household withSyncStatus(SyncStatus status) => Household(
+        id: id,
+        name: name,
+        address: address,
+        notes: notes,
+        baseVersion: baseVersion,
+        conflict: conflict,
+        conflictServer: conflictServer,
+        deletedLocally: deletedLocally,
+        syncStatus: status,
+      );
 
   factory Household.fromServer(ServerHousehold s) => Household(
         id: s.id,
@@ -97,18 +113,21 @@ class QueueItem {
     required this.op,
     required this.baseVersion,
     this.attempts = 0,
+    this.nextRetryAt,
   });
 
   final String id; // household id: one pending item per household
   final SyncOp op;
   final int baseVersion;
   final int attempts;
+  final int? nextRetryAt; // milliseconds since epoch
 
   factory QueueItem.fromMap(Map m) => QueueItem(
         id: m['id'] as String,
         op: SyncOp.values.byName(m['op'] as String),
         baseVersion: m['baseVersion'] as int? ?? 0,
         attempts: m['attempts'] as int? ?? 0,
+        nextRetryAt: m['nextRetryAt'] as int?,
       );
 
   Map<String, dynamic> toMap() => {
@@ -116,6 +135,7 @@ class QueueItem {
         'op': op.name,
         'baseVersion': baseVersion,
         'attempts': attempts,
+        'nextRetryAt': nextRetryAt,
       };
 }
 
